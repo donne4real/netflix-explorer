@@ -9,7 +9,9 @@ Two ways to authenticate:
 """
 from __future__ import annotations
 
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
@@ -24,6 +26,51 @@ NETFLIX = "netflix"
 RETRYABLE_STATUSES = (429, 500, 502, 503, 504)
 MAX_RETRIES = 2
 
+# ISO 639-2/B/T common language codes -> readable display names
+ISO_LANG_NAMES: dict[str, str] = {
+    "eng": "English", "spa": "Spanish", "fra": "French", "fre": "French",
+    "deu": "German", "ger": "German", "ita": "Italian", "por": "Portuguese",
+    "jpn": "Japanese", "kor": "Korean", "zho": "Chinese", "chi": "Chinese",
+    "cmn": "Mandarin", "yue": "Cantonese", "hin": "Hindi", "ara": "Arabic",
+    "tur": "Turkish", "pol": "Polish", "rus": "Russian", "nld": "Dutch",
+    "dut": "Dutch", "swe": "Swedish", "dan": "Danish", "nor": "Norwegian",
+    "fin": "Finnish", "tha": "Thai", "ind": "Indonesian", "vie": "Vietnamese",
+    "fil": "Filipino", "tgl": "Tagalog", "yor": "Yorùbá", "ibo": "Igbo",
+    "hau": "Hausa", "swa": "Swahili", "zul": "Zulu", "xho": "Xhosa",
+    "afr": "Afrikaans", "amh": "Amharic", "tam": "Tamil", "tel": "Telugu",
+    "mal": "Malayalam", "ben": "Bengali", "mar": "Marathi", "pan": "Punjabi",
+    "heb": "Hebrew", "ell": "Greek", "gre": "Greek", "ces": "Czech",
+    "cze": "Czech", "hun": "Hungarian", "ron": "Romanian", "rum": "Romanian",
+    "ukr": "Ukrainian", "msa": "Malay", "may": "Malay", "fas": "Persian",
+    "per": "Persian", "urd": "Urdu",
+}
+
+QUALITY_LABELS: dict[str, str] = {
+    "uhd": "4K UHD",
+    "qhd": "QHD",
+    "hd": "HD",
+    "sd": "SD",
+}
+
+# ISO 3166-1 alpha-2 (lowercase, MOTN) -> ISO 3166-1 alpha-3 (Plotly choropleth)
+ALPHA2_TO_ALPHA3: dict[str, str] = {
+    "ae": "ARE", "ar": "ARG", "at": "AUT", "au": "AUS", "az": "AZE",
+    "be": "BEL", "bg": "BGR", "bo": "BOL", "br": "BRA", "ca": "CAN",
+    "ch": "CHE", "cl": "CHL", "co": "COL", "cr": "CRI", "cy": "CYP",
+    "cz": "CZE", "de": "DEU", "dk": "DNK", "ec": "ECU", "ee": "EST",
+    "eg": "EGY", "es": "ESP", "fi": "FIN", "fr": "FRA", "gb": "GBR",
+    "gr": "GRC", "gt": "GTM", "hk": "HKG", "hn": "HND", "hr": "HRV",
+    "hu": "HUN", "id": "IDN", "ie": "IRL", "il": "ISR", "in": "IND",
+    "is": "ISL", "it": "ITA", "jp": "JPN", "ke": "KEN", "kr": "KOR",
+    "lt": "LTU", "lu": "LUX", "lv": "LVA", "ma": "MAR", "md": "MDA",
+    "mk": "MKD", "mx": "MEX", "my": "MYS", "ng": "NGA", "nl": "NLD",
+    "no": "NOR", "nz": "NZL", "pa": "PAN", "pe": "PER", "ph": "PHL",
+    "pl": "POL", "pt": "PRT", "qa": "QAT", "ro": "ROU", "rs": "SRB",
+    "ru": "RUS", "sa": "SAU", "se": "SWE", "sg": "SGP", "si": "SVN",
+    "sk": "SVK", "sv": "SLV", "th": "THA", "tr": "TUR", "tw": "TWN",
+    "ua": "UKR", "us": "USA", "ve": "VEN", "vn": "VNM", "za": "ZAF",
+}
+
 
 class ApiError(Exception):
     """Expected API failure (auth, quota, http error) with a user-friendly message."""
@@ -37,15 +84,34 @@ class StreamingAvailabilityClient:
         else:
             self.base_url = DIRECT_BASE_URL
             headers = {"X-API-Key": api_key}
+        self._headers = dict(headers)
         self._session = requests.Session()
-        self._session.headers.update(headers)
+        self._session.headers.update(self._headers)
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self.request_count = 0
+
+    def _get_session(self) -> requests.Session:
+        """Return the main-thread session (preserving test mockability) or a
+        thread-local session when called concurrently from worker threads."""
+        if threading.current_thread() is threading.main_thread():
+            return self._session
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(self._headers)
+            self._local.session = sess
+        return sess
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         params = {k: v for k, v in (params or {}).items() if v not in (None, "")}
+        sess = self._get_session()
         resp = None
         for attempt in range(MAX_RETRIES + 1):
             try:
-                resp = self._session.get(f"{self.base_url}{path}", params=params, timeout=30)
+                with self._lock:
+                    self.request_count += 1
+                resp = sess.get(f"{self.base_url}{path}", params=params, timeout=30)
             except requests.RequestException as exc:
                 raise ApiError(f"Network error calling the API: {exc}") from exc
             if resp.status_code in RETRYABLE_STATUSES and attempt < MAX_RETRIES:
@@ -150,17 +216,26 @@ def cached_title_search(_client: StreamingAvailabilityClient, title: str, countr
     return _client.search_by_title(title, country)
 
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)
 def cached_show(_client: StreamingAvailabilityClient, show_id: str, country: str | None = None) -> dict:
     return _client.get_show(show_id, country)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_show_safe(_client: StreamingAvailabilityClient, show_id: str, country: str | None = None) -> dict | None:
+    """Cached get_show returning None on ApiError (e.g. 404 for titles not in MOTN)."""
+    try:
+        return _client.get_show(show_id, country)
+    except ApiError:
+        return None
+
+
+@st.cache_data(ttl=600, show_spinner=False)
 def cached_filter_search(_client: StreamingAvailabilityClient, cursor: str | None = None, **kwargs) -> dict:
     return _client.search_by_filters(cursor=cursor, **kwargs)
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def cached_changes(_client: StreamingAvailabilityClient, cursor: str | None = None, **kwargs) -> dict:
     return _client.get_changes(cursor=cursor, **kwargs)
 
@@ -174,6 +249,15 @@ def cached_top_shows(_client: StreamingAvailabilityClient, country: str,
 # --------------------------------------------------------------------- #
 # plain-data helpers
 # --------------------------------------------------------------------- #
+def bucket_now_ts(step_seconds: int = 900, now_ts: int | None = None) -> int:
+    """Round current UTC timestamp down to `step_seconds` (default 15 min)
+    so `/changes` queries actually hit Streamlit's cache instead of busting every second."""
+    ts = int(datetime.now(tz=timezone.utc).timestamp()) if now_ts is None else int(now_ts)
+    if step_seconds <= 1:
+        return ts
+    return (ts // step_seconds) * step_seconds
+
+
 def netflix_option_for_country(show: dict, country_code: str) -> dict | None:
     """Return the Netflix streaming option for a country, or None."""
     for opt in (show.get("streamingOptions") or {}).get(country_code, []):
@@ -197,3 +281,77 @@ def show_year(show: dict) -> str:
 
 def genre_names(show: dict) -> list[str]:
     return [g.get("name", "") for g in show.get("genres", []) if g.get("name")]
+
+
+def format_runtime(show: dict) -> str:
+    """Format movie runtime ('1h 58m') or series length ('3 seasons · 26 eps')."""
+    if show.get("showType") == "movie":
+        mins = show.get("runtime")
+        if not mins or mins <= 0:
+            return ""
+        h, m = divmod(int(mins), 60)
+        return f"{h}h {m}m" if h else f"{m}m"
+    seasons = show.get("seasonCount")
+    episodes = show.get("episodeCount")
+    parts = []
+    if seasons:
+        parts.append(f"{seasons} season" + ("s" if seasons != 1 else ""))
+    if episodes:
+        parts.append(f"{episodes} eps")
+    return " · ".join(parts)
+
+
+def quality_label(opt: dict | None) -> str:
+    if not opt:
+        return ""
+    q = (opt.get("quality") or "").lower()
+    return QUALITY_LABELS.get(q, q.upper() if q else "")
+
+
+def _locale_name(locale: dict | None) -> str:
+    if not locale or not isinstance(locale, dict):
+        return ""
+    code = (locale.get("language") or "").lower()
+    if not code:
+        return ""
+    return ISO_LANG_NAMES.get(code, code.upper())
+
+
+def audio_languages(opt: dict | None) -> list[str]:
+    """Deduplicated readable audio language names for a streaming option."""
+    if not opt:
+        return []
+    seen: list[str] = []
+    for loc in opt.get("audios") or []:
+        name = _locale_name(loc)
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def subtitle_languages(opt: dict | None) -> list[str]:
+    """Deduplicated readable subtitle language names for a streaming option."""
+    if not opt:
+        return []
+    seen: list[str] = []
+    for sub in opt.get("subtitles") or []:
+        loc = sub.get("locale") if isinstance(sub, dict) else None
+        name = _locale_name(loc)
+        if name and name not in seen:
+            seen.append(name)
+    return seen
+
+
+def expiry_label(opt: dict | None) -> str:
+    """Human-readable leaving-soon string, using exact expiresOn date when available."""
+    if not opt or not opt.get("expiresSoon"):
+        return ""
+    exp = opt.get("expiresOn")
+    if exp:
+        date_str = datetime.fromtimestamp(int(exp), tz=timezone.utc).strftime("%b %d, %Y")
+        return f"Leaving {date_str}"
+    return "Leaving soon"
+
+
+def alpha2_to_alpha3(country_code: str) -> str | None:
+    return ALPHA2_TO_ALPHA3.get((country_code or "").lower())

@@ -1,15 +1,18 @@
-"""Optional TMDB client used for smarter 'similar shows' recommendations.
+"""Optional TMDB client used for smarter recommendations, origin-country
+discovery, and YouTube trailer lookup.
 
 Free API key: https://www.themoviedb.org/settings/api
 The Streaming Availability API returns a tmdbId (e.g. "movie/550", "tv/1399")
-for every show, which lets us cross-reference TMDB recommendations and then
-check Netflix availability for each recommended title.
+for every show, which lets us cross-reference TMDB recommendations, trailers,
+and country-of-origin discovery, then check Netflix availability.
 """
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import requests
+import streamlit as st
 
 TMDB_BASE_URL = "https://api.themoviedb.org/3"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w342"
@@ -23,11 +26,26 @@ class TmdbClient:
     def __init__(self, api_key: str) -> None:
         self.api_key = api_key
         self._session = requests.Session()
+        self._local = threading.local()
+        self._lock = threading.Lock()
+        self.request_count = 0
+
+    def _get_session(self) -> requests.Session:
+        if threading.current_thread() is threading.main_thread():
+            return self._session
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._local.session = sess
+        return sess
 
     def _get(self, path: str, params: dict[str, Any] | None = None) -> dict:
         params = {"api_key": self.api_key, **(params or {})}
+        sess = self._get_session()
         try:
-            resp = self._session.get(f"{TMDB_BASE_URL}{path}", params=params, timeout=30)
+            with self._lock:
+                self.request_count += 1
+            resp = sess.get(f"{TMDB_BASE_URL}{path}", params=params, timeout=30)
         except requests.RequestException as exc:
             raise TmdbError(f"Network error calling TMDB: {exc}") from exc
         if resp.status_code != 200:
@@ -54,6 +72,55 @@ class TmdbClient:
         params.setdefault("page", 1)
         return self._get(f"/discover/{media_type}", params).get("results", [])
 
+    def videos(self, media_type: str, tmdb_id: str | int) -> list[dict]:
+        """Return trailers/teasers for a movie or TV series from TMDB."""
+        return self._get(f"/{media_type}/{tmdb_id}/videos").get("results", [])
+
+    def trailer_url(self, media_type: str, tmdb_id: str | int) -> str | None:
+        """Pick the best official YouTube trailer URL, or None if unavailable."""
+        vids = [v for v in self.videos(media_type, tmdb_id)
+                if v.get("site") == "YouTube" and v.get("key")]
+        if not vids:
+            return None
+        # Prefer Official Trailer > any Trailer > Official Teaser > first YouTube video
+        vids.sort(key=lambda v: (
+            v.get("type") != "Trailer",
+            not bool(v.get("official")),
+            v.get("type") != "Teaser",
+        ))
+        return f"https://www.youtube.com/watch?v={vids[0]['key']}"
+
+
+# --------------------------------------------------------------------- #
+# Streamlit-cached TMDB helpers
+# --------------------------------------------------------------------- #
+@st.cache_resource
+def get_tmdb_client(api_key: str) -> TmdbClient:
+    return TmdbClient(api_key)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_tmdb_similar(_tmdb: TmdbClient, media_type: str, tmdb_id: str) -> list[dict]:
+    return _tmdb.similar(media_type, tmdb_id)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_tmdb_recommendations(_tmdb: TmdbClient, media_type: str, tmdb_id: str) -> list[dict]:
+    return _tmdb.recommendations(media_type, tmdb_id)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def cached_tmdb_discover(_tmdb: TmdbClient, media_type: str, **params) -> list[dict]:
+    return _tmdb.discover(media_type, **params)
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def cached_tmdb_trailer(_tmdb: TmdbClient, media_type: str, tmdb_id: str) -> str | None:
+    try:
+        return _tmdb.trailer_url(media_type, tmdb_id)
+    except TmdbError:
+        return None
+
 
 # MOTN genre id -> (TMDB movie genre id, TMDB tv genre id); None = no equivalent.
 # TMDB genre refs: https://developer.themoviedb.org/reference/genre-movie-list
@@ -74,7 +141,7 @@ def motn_genres_to_tmdb(motn_genre_ids: list[str], media_type: str) -> list[int]
     mapped = []
     for gid in motn_genre_ids:
         pair = TMDB_GENRE_MAP.get(gid)
-        if pair and pair[idx]:
+        if pair and pair[idx] and pair[idx] not in mapped:
             mapped.append(pair[idx])
     return mapped
 
