@@ -1,9 +1,11 @@
 """Unit tests for tmdb_client (offline, mocked HTTP)."""
 from __future__ import annotations
 
+import traceback
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 
 from tmdb_client import TmdbClient, TmdbError, motn_genres_to_tmdb, tmdb_poster_url
 
@@ -60,3 +62,12 @@ def test_trailer_url_prefers_official_youtube_trailer():
     assert t.trailer_url("movie", 550) is None
     assert tmdb_poster_url("/abc.jpg") == "https://image.tmdb.org/t/p/w342/abc.jpg"
     assert tmdb_poster_url(None) is None
+
+
+def test_network_error_does_not_expose_api_key():
+    t = TmdbClient("SECRETKEY")
+    t._session.get = MagicMock(side_effect=requests.ConnectionError(
+        "Max retries exceeded with url: /3/discover/movie?api_key=SECRETKEY"))
+    with pytest.raises(TmdbError) as err:
+        t.discover("movie")
+    assert "SECRETKEY" not in "".join(traceback.format_exception(err.value))

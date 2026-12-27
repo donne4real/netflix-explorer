@@ -47,7 +47,8 @@ class TmdbClient:
                 self.request_count += 1
             resp = sess.get(f"{TMDB_BASE_URL}{path}", params=params, timeout=30)
         except requests.RequestException as exc:
-            raise TmdbError(f"Network error calling TMDB: {exc}") from exc
+            # The exception text contains the full URL, including api_key: never show or chain it.
+            raise TmdbError(f"Network error calling TMDB ({type(exc).__name__}). Try again shortly.") from None
         if resp.status_code != 200:
             raise TmdbError(f"TMDB error {resp.status_code}: {resp.text[:200]}")
         return resp.json()
@@ -144,6 +145,11 @@ def motn_genres_to_tmdb(motn_genre_ids: list[str], media_type: str) -> list[int]
         if pair and pair[idx] and pair[idx] not in mapped:
             mapped.append(pair[idx])
     return mapped
+
+
+def genres_missing_from_tmdb(motn_genre_ids: list[str], media_type: str) -> list[str]:
+    """Genre ids TMDB can't filter by for a media type (e.g. thriller, horror and romance for TV)."""
+    return [gid for gid in motn_genre_ids if not motn_genres_to_tmdb([gid], media_type)]
 
 
 def tmdb_poster_url(poster_path: str | None) -> str | None:

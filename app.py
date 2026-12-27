@@ -27,14 +27,14 @@ import streamlit as st
 from api_client import (
     ApiError, alpha2_to_alpha3, audio_languages, bucket_now_ts, cached_changes,
     cached_countries, cached_filter_search, cached_genres, cached_show,
-    cached_show_safe, cached_title_search, cached_top_shows, expiry_label,
-    format_runtime, genre_names, get_client, netflix_option_for_country,
+    cached_title_search, cached_top_shows, expiry_label,
+    format_runtime, genre_names, get_client, lookup_show, netflix_option_for_country,
     poster_url, quality_label, show_year, subtitle_languages,
 )
 from mood_parser import PRESET_VIBES, filter_shows_post, parse_mood_prompt
 from tmdb_client import (
     TmdbError, cached_tmdb_discover, cached_tmdb_recommendations,
-    cached_tmdb_similar, cached_tmdb_trailer, get_tmdb_client,
+    cached_tmdb_similar, cached_tmdb_trailer, genres_missing_from_tmdb, get_tmdb_client,
     motn_genres_to_tmdb,
 )
 from watchlist import (
@@ -398,29 +398,42 @@ def to_csv(rows: list[dict]) -> bytes:
     return buf.getvalue().encode("utf-8-sig")
 
 
-def check_netflix_availability(media_type: str, tmdb_ids: list[int], country: str) -> list[dict]:
-    """Look up TMDB ids in the catalog API in parallel (with caching);
-    keep only titles that are on Netflix in `country`."""
+def warn_unchecked(count: int) -> None:
+    if count:
+        st.warning(f"Couldn't check {count} title(s) because of a quota or network error, "
+                   "so results may be incomplete. Wait a minute, then search again.")
+
+
+def check_netflix_availability(media_type: str, tmdb_ids: list[int], country: str) -> tuple[list[dict], int]:
+    """Look up TMDB ids in the catalog API in parallel (with caching). Returns the titles that
+    are on Netflix in `country`, and how many titles couldn't be checked."""
     if not tmdb_ids:
-        return []
+        return [], 0
     with ThreadPoolExecutor(max_workers=8) as pool:
         fetched = list(pool.map(
-            lambda mid: cached_show_safe(client, mid, country),
+            lambda mid: lookup_show(client, mid, country),
             [f"{media_type}/{i}" for i in tmdb_ids],
         ))
-    return [s for s in fetched if s and netflix_option_for_country(s, country)]
+    shows = [s for s, _ in fetched if s and netflix_option_for_country(s, country)]
+    return shows, sum(1 for _, err in fetched if err)
 
 
 def tmdb_origin_search(origin_code: str, media_types: list[str], motn_genre_ids: list[str],
                        genres_relation: str, rating_min: int, years: tuple[int, int],
                        order_by: str, direction: str, country: str,
-                       keyword: str | None = None, page: int = 1) -> list[dict]:
+                       keyword: str | None = None, page: int = 1) -> tuple[list[dict], int]:
     """Discover titles by country of origin via TMDB (cached), then keep those on Netflix
-    in `country`. E.g. origin_code="NG" finds Nollywood titles."""
+    in `country`. E.g. origin_code="NG" finds Nollywood titles.
+    Returns (shows, number of titles that couldn't be checked)."""
     found: list[dict] = []
+    unchecked = 0
     kw = (keyword or "").lower().strip()
     for mt in media_types:
         tmdb_genres = motn_genres_to_tmdb(motn_genre_ids, mt)
+        # Genres TMDB can't filter by are checked against the catalog's own genres below.
+        missing_genres = set(genres_missing_from_tmdb(motn_genre_ids, mt))
+        if missing_genres and genres_relation == "or":
+            tmdb_genres = []  # filtering on only some of the genres would hide the others
         sort_field = TMDB_SORT.get(order_by, "popularity")
         if isinstance(sort_field, dict):
             sort_field = sort_field[mt]
@@ -439,11 +452,18 @@ def tmdb_origin_search(origin_code: str, media_types: list[str], motn_genre_ids:
         params[f"{date_field}.gte"] = f"{years[0]}-01-01"
         params[f"{date_field}.lte"] = f"{years[1]}-12-31"
         results = cached_tmdb_discover(tmdb, mt, **params)
-        shows = check_netflix_availability(mt, [r["id"] for r in results][:24], country)
+        shows, failed = check_netflix_availability(mt, [r["id"] for r in results][:24], country)
+        unchecked += failed
+        if missing_genres:
+            ids_of = lambda s: {g.get("id") for g in s.get("genres", [])}
+            if genres_relation == "or":
+                shows = [s for s in shows if ids_of(s) & set(motn_genre_ids)]
+            else:
+                shows = [s for s in shows if missing_genres <= ids_of(s)]
         if kw:
             shows = [s for s in shows if kw in f"{s.get('title', '')} {s.get('overview', '')}".lower()]
         found.extend(shows)
-    return found
+    return found, unchecked
 
 
 def build_world_map(full_show: dict, rows: list[dict]) -> go.Figure:
@@ -558,6 +578,7 @@ with tab_mood:
     should_run = mood_submit or st.session_state.pop("mood_autorun", False)
     if should_run and prompt_text.strip():
         parsed = parse_mood_prompt(prompt_text)
+        unchecked = 0
         try:
             with st.spinner("Translating mood & querying Netflix catalog…"):
                 if parsed.origin_country and tmdb:
@@ -566,7 +587,7 @@ with tab_mood:
                         else ["tv"] if parsed.show_type == "series"
                         else ["movie", "tv"]
                     )
-                    raw_shows = tmdb_origin_search(
+                    raw_shows, unchecked = tmdb_origin_search(
                         origin_code=parsed.origin_country,
                         media_types=m_types,
                         motn_genre_ids=parsed.genres,
@@ -606,6 +627,7 @@ with tab_mood:
                     "chips": parsed.chips,
                     "source": source_note,
                     "shows": final_shows,
+                    "unchecked": unchecked,
                 }
         except (ApiError, TmdbError) as exc:
             st.error(str(exc))
@@ -615,6 +637,7 @@ with tab_mood:
         chips_html = "".join(f'<span class="nf-chip">{html.escape(c)}</span>' for c in m_state["chips"])
         st.markdown(f'<div class="nf-chips">{chips_html}</div>', unsafe_allow_html=True)
         st.caption(f"Found **{len(m_state['shows'])}** titles on Netflix ({country_labels[m_country]}) · {m_state['source']}")
+        warn_unchecked(m_state["unchecked"])
         if m_state["shows"]:
             render_show_grid(m_state["shows"], m_country, "mood")
         else:
@@ -807,7 +830,8 @@ with tab_compare:
                 st.error(str(exc))
 
         full = st.session_state.get("cmp_full")
-        if full:
+        # Only show the map for the title that is currently selected
+        if full and picked and full.get("id") == picked.get("id"):
             head = st.columns([1, 4])
             with head[0]:
                 p = poster_url(full)
@@ -855,6 +879,8 @@ with tab_compare:
                                mime="text/csv", key="cmp_csv")
     else:
         st.subheader("Compare top Netflix catalogs between two countries")
+        st.caption("Compares each country's 20 most popular matching titles (rated 60+). "
+                   "A title in only one list may still be on Netflix in the other country.")
         d1, d2, d3, d4 = st.columns(4)
         with d1:
             cc_a = pick_country("Country A", "diff_cc_a", default_cc=home_country)
@@ -903,15 +929,15 @@ with tab_compare:
             overlap = round(100 * len(d_state["both"]) / total_unique) if total_unique else 0
 
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric(f"Only in {name_a}", len(d_state["only_a"]))
-            k2.metric(f"Only in {name_b}", len(d_state["only_b"]))
-            k3.metric("In both", len(d_state["both"]))
-            k4.metric("Top-slice overlap", f"{overlap}%")
+            k1.metric(f"Only in {name_a}'s top 20", len(d_state["only_a"]))
+            k2.metric(f"Only in {name_b}'s top 20", len(d_state["only_b"]))
+            k3.metric("In both top 20s", len(d_state["both"]))
+            k4.metric("Top 20 overlap", f"{overlap}%")
 
             sub_a, sub_b, sub_both = st.tabs([
-                f"Exclusive to {name_a} ({len(d_state['only_a'])})",
-                f"Exclusive to {name_b} ({len(d_state['only_b'])})",
-                f"Shared ({len(d_state['both'])})",
+                f"Only in {name_a}'s top 20 ({len(d_state['only_a'])})",
+                f"Only in {name_b}'s top 20 ({len(d_state['only_b'])})",
+                f"In both top 20s ({len(d_state['both'])})",
             ])
             with sub_a:
                 render_show_grid(d_state["only_a"], d_state["cc_a"], "diff_a")
@@ -977,12 +1003,11 @@ with tab_genre:
             media_types = {"all": ["movie", "tv"], "movie": ["movie"], "series": ["tv"]}[g_type]
             try:
                 with st.spinner("Discovering via TMDB + checking Netflix availability…"):
-                    shows = tmdb_origin_search(origin_code, media_types, genre_id_list,
-                                               genres_relation, eff_rating, years,
-                                               eff_order, direction, g_country,
-                                               keyword=keyword.strip() or None)
+                    shows, unchecked = tmdb_origin_search(
+                        origin_code, media_types, genre_id_list, genres_relation, eff_rating,
+                        years, eff_order, direction, g_country, keyword=keyword.strip() or None)
                 st.session_state["gx_state"] = {"sig": sig, "shows": shows,
-                                                "mode": "tmdb", "page": 1}
+                                                "mode": "tmdb", "page": 1, "unchecked": unchecked}
             except TmdbError as exc:
                 st.error(str(exc))
         else:
@@ -1000,21 +1025,23 @@ with tab_genre:
     if g_state and g_state["sig"] == sig:
         suffix = " — via TMDB origin discovery" if g_state.get("mode") == "tmdb" else ""
         st.caption(f"{len(g_state['shows'])} titles on Netflix{suffix}")
+        warn_unchecked(g_state.get("unchecked", 0))
         render_show_grid(g_state["shows"], g_country, "gx")
         if g_state.get("mode") == "tmdb":
-            if g_state["shows"] and st.button("Load more", key="gx_more"):
+            # Offered even with no matches: a page can be empty while later pages aren't
+            if st.button("Load more", key="gx_more"):
                 media_types = {"all": ["movie", "tv"], "movie": ["movie"],
                                "series": ["tv"]}[g_type]
                 try:
                     with st.spinner("Loading more…"):
-                        more = tmdb_origin_search(origin_code, media_types, genre_id_list,
-                                                  genres_relation, eff_rating, years,
-                                                  eff_order, direction, g_country,
-                                                  keyword=keyword.strip() or None,
-                                                  page=g_state["page"] + 1)
+                        more, unchecked = tmdb_origin_search(
+                            origin_code, media_types, genre_id_list, genres_relation, eff_rating,
+                            years, eff_order, direction, g_country,
+                            keyword=keyword.strip() or None, page=g_state["page"] + 1)
                     seen = {s["id"] for s in g_state["shows"]}
                     g_state["shows"] += [s for s in more if s["id"] not in seen]
                     g_state["page"] += 1
+                    g_state["unchecked"] += unchecked
                 except TmdbError as exc:
                     st.error(str(exc))
                 st.rerun()
@@ -1082,11 +1109,13 @@ with tab_similar:
                     unique = list({r["id"]: r for r in recs}.values())[:20]
                     ids = [f"{media_type}/{r['id']}" for r in unique]
 
+                    unchecked = 0
                     found, prog = [], st.progress(0.0, text="Checking Netflix availability…")
                     with ThreadPoolExecutor(max_workers=8) as pool:
-                        futures = [pool.submit(cached_show_safe, client, mid, s_country) for mid in ids]
+                        futures = [pool.submit(lookup_show, client, mid, s_country) for mid in ids]
                         for done, fut in enumerate(as_completed(futures), 1):
-                            s = fut.result()
+                            s, err = fut.result()
+                            unchecked += bool(err)
                             if s and netflix_option_for_country(s, s_country):
                                 found.append(s)
                             prog.progress(done / max(len(ids), 1), text=f"Checking {done}/{len(ids)}…")
@@ -1095,11 +1124,13 @@ with tab_similar:
                         "sig": seed_sig, "shows": found,
                         "note": f"{len(found)} of the {len(unique)} closest TMDB matches are on "
                                 f"Netflix in {country_labels[s_country]}.",
+                        "unchecked": unchecked,
                     }
 
         sim_state = st.session_state.get("sim_state")
         if sim_state and sim_state["sig"] == seed_sig:
             st.caption(sim_state["note"])
+            warn_unchecked(sim_state.get("unchecked", 0))
             if sim_state["shows"]:
                 render_show_grid(sim_state["shows"], s_country, "sim")
             else:
@@ -1146,14 +1177,17 @@ with tab_watch:
                 "on any card in the other tabs, or import a `watchlist.json` backup above.")
     else:
         w_country = pick_country("Check availability in", "wl_country")
-        wl_shows, leaving, unavailable = [], [], []
+        wl_shows, leaving, unavailable, unchecked_titles = [], [], [], []
         with st.spinner("Checking Netflix availability in parallel…"):
             with ThreadPoolExecutor(max_workers=8) as pool:
                 fetched = list(pool.map(
-                    lambda item: (item, cached_show_safe(client, item["id"], w_country)),
+                    lambda item: (item, *lookup_show(client, item["id"], w_country)),
                     wl,
                 ))
-        for item, s in fetched:
+        for item, s, err in fetched:
+            if err:
+                unchecked_titles.append(item.get("title", "?"))
+                continue
             if not s:
                 unavailable.append(item.get("title", "?"))
                 continue
@@ -1166,6 +1200,9 @@ with tab_watch:
 
         if leaving:
             st.warning("⚠️ Leaving Netflix soon: **" + "**, **".join(leaving) + "**")
+        if unchecked_titles:
+            st.warning("Couldn't check (quota or network error, try again in a minute): "
+                       + ", ".join(unchecked_titles))
         if unavailable:
             st.info(f"Not on Netflix in {country_labels[w_country]}: " + ", ".join(unavailable))
 

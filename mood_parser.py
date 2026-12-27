@@ -47,7 +47,7 @@ ORIGIN_PATTERNS: list[tuple[str, str, str | None, str]] = [
     (r"\b(german|germany)\b", "DE", "de", "Origin: Germany 🇩🇪"),
     (r"\b(turkish|turkey)\b", "TR", "tr", "Origin: Turkey 🇹🇷"),
     (r"\b(british|uk|united\s+kingdom|english\s+period)\b", "GB", "en", "Origin: UK 🇬🇧"),
-    (r"\b(american|us|usa|hollywood)\b", "US", "en", "Origin: US 🇺🇸"),
+    (r"\b(american|the\s+us|usa|hollywood)\b", "US", "en", "Origin: US 🇺🇸"),
     (r"\b(brazilian|brazil)\b", "BR", "pt", "Origin: Brazil 🇧🇷"),
     (r"\b(mexican|mexico)\b", "MX", "es", "Origin: Mexico 🇲🇽"),
     (r"\b(italian|italy)\b", "IT", "it", "Origin: Italy 🇮🇹"),
@@ -101,6 +101,19 @@ PRESET_VIBES: list[dict[str, str]] = [
     {"label": "🎞️ 90s Action Classics", "prompt": "90s action crime movie rated above 70"},
 ]
 
+# "not scary", "isn't too dark", "no horror or gore" -> the user does NOT want these terms
+_NEGATED_PHRASE = re.compile(
+    r"\b(?:not|no|non|nothing|without|never|(?:is|are|was|does|do)n['’]?t)\b"
+    r"(?!\s+(?:more|longer|over|only|just)\b)"  # "no more than 2 hours", "not only comedy"
+    r"[\s-]+(?:(?:too|very|really|so|that|overly|any|a|an)\s+)*"
+    r"[\w-]+(?:\s+(?:or|nor)\s+[\w-]+)*"
+)
+
+_HOURS = r"(?:hours?|hrs?|h)\b"
+_MINUTES = r"(?:minutes?|mins?|m)\b"
+_AT_MOST = r"(?:\bunder|\bless\s+than|\bnot?\s+(?:more|longer)\s+than|\bnot\s+over|\bat\s+most|<=?)\s*"
+_AT_LEAST = r"(?:(?<!\bno )(?<!\bnot )\b(?:over|(?:more|longer)\s+than)|\bat\s+least|>=?)\s*"
+
 # Words stripped before deciding if a concrete theme keyword remains
 _STOPWORDS = {
     "a", "an", "the", "and", "or", "with", "without", "for", "from", "in", "on", "of", "to",
@@ -111,7 +124,7 @@ _STOPWORDS = {
     "above", "at", "least", "best", "top", "popular", "hidden", "gem", "gems", "underrated",
     "overlooked", "highly", "acclaimed", "recent", "new", "modern", "classic", "classics",
     "vintage", "old", "after", "since", "before", "between", "era", "like", "vibe", "mood",
-    "find", "give", "want", "looking",
+    "find", "give", "want", "looking", "that", "but",
 }
 
 
@@ -119,7 +132,9 @@ def parse_mood_prompt(prompt: str, current_year: int | None = None) -> MoodQuery
     """Parse a natural-language streaming prompt into structured filters."""
     cur_year = current_year or datetime.now().year
     raw = (prompt or "").strip()
-    low = raw.lower()
+    # Uppercase "US" is the country; lowercase "us" is usually the pronoun ("for us to watch")
+    low = re.sub(r"\bUS\b", "usa", raw).lower()
+    low = _NEGATED_PHRASE.sub(lambda m: " " * len(m.group()), low)
     q = MoodQuery(raw=raw, year_max=cur_year)
     if not low:
         return q
@@ -171,8 +186,8 @@ def parse_mood_prompt(prompt: str, current_year: int | None = None) -> MoodQuery
         q.chips.append("Genres: " + ", ".join(g.title() for g in q.genres))
 
     # 4. Runtime constraints (movies)
-    m_hr = _record(re.search(r"\b(?:under|less\s+than|<)\s*(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b", low))
-    m_min = _record(re.search(r"\b(?:under|less\s+than|<)\s*(\d{2,3})\s*(?:minutes?|mins?|m)\b", low))
+    m_hr = _record(re.search(_AT_MOST + r"(\d+(?:\.\d+)?)\s*" + _HOURS, low))
+    m_min = _record(re.search(_AT_MOST + r"(\d{2,3})\s*" + _MINUTES, low))
     if m_hr:
         q.max_runtime = int(round(float(m_hr.group(1)) * 60))
     elif m_min:
@@ -185,9 +200,13 @@ def parse_mood_prompt(prompt: str, current_year: int | None = None) -> MoodQuery
             q.chips.append("Type: Movies")
         q.chips.append(f"Runtime ≤ {q.max_runtime}m")
 
-    m_over = _record(re.search(r"\b(?:over|more\s+than|>)\s*(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b", low))
-    if m_over:
-        q.min_runtime = int(round(float(m_over.group(1)) * 60))
+    m_over_hr = _record(re.search(_AT_LEAST + r"(\d+(?:\.\d+)?)\s*" + _HOURS, low))
+    m_over_min = _record(re.search(_AT_LEAST + r"(\d{2,3})\s*" + _MINUTES, low))
+    if m_over_hr:
+        q.min_runtime = int(round(float(m_over_hr.group(1)) * 60))
+    elif m_over_min:
+        q.min_runtime = int(m_over_min.group(1))
+    if q.min_runtime:
         q.chips.append(f"Runtime ≥ {q.min_runtime}m")
 
     # 5. Hidden gems & ratings
@@ -198,7 +217,8 @@ def parse_mood_prompt(prompt: str, current_year: int | None = None) -> MoodQuery
         q.chips.append("Mode: Hidden Gems")
 
     m_rate = _record(re.search(
-        r"\b(?:rated\s+(?:above|over)|rating\s*(?:>=|>|above|over)|at\s+least)\s*(\d+(?:\.\d+)?)\b", low
+        r"\b(?:rated\s+(?:above|over)|rating\s*(?:>=|>|above|over)|at\s+least)\s*(\d+(?:\.\d+)?)\b"
+        r"(?!\.\d|\s*(?:hours?|hrs?|h|minutes?|mins?|m|seasons?|episodes?)\b)", low
     ))
     if m_rate:
         val = float(m_rate.group(1))

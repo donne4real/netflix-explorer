@@ -1,6 +1,8 @@
 """Unit tests for natural-language mood & vibe query parser."""
 from __future__ import annotations
 
+import pytest
+
 from mood_parser import filter_shows_post, parse_mood_prompt
 
 
@@ -49,3 +51,46 @@ def test_post_filter_runtime_and_hidden_gem_sort():
     ]
     out = filter_shows_post(shows, q)
     assert [s["id"] for s in out] == ["2", "3"]
+
+
+@pytest.mark.parametrize("prompt,origin", [
+    ("something funny for us to watch", None),
+    ("show us movies", None),
+    ("US crime series", "US"),
+    ("comedy from the us", "US"),
+    ("american comedy", "US"),
+])
+def test_us_pronoun_is_not_a_country(prompt, origin):
+    assert parse_mood_prompt(prompt).origin_country == origin
+
+
+@pytest.mark.parametrize("prompt", [
+    "comedy that is not scary",
+    "comedy that isn't too scary",
+    "comedy, nothing scary",
+    "comedy without horror",
+    "comedy with no horror or murder",
+])
+def test_negated_terms_are_not_requested(prompt):
+    q = parse_mood_prompt(prompt)
+    assert q.genres == ["comedy"]
+    assert q.keyword is None
+
+
+@pytest.mark.parametrize("prompt,shortest,longest", [
+    ("movie at least 2 hours long", 120, None),
+    ("movie at least 2.5 hours long", 150, None),
+    ("movie over 90 minutes", 90, None),
+    ("action movie < 100 minutes", None, 100),
+    ("action movie no more than 2 hours", None, 120),
+    ("movie over 1 hour but under 2 hours", 60, 120),
+])
+def test_runtime_phrases(prompt, shortest, longest):
+    q = parse_mood_prompt(prompt)
+    assert (q.min_runtime, q.max_runtime) == (shortest, longest)
+    assert q.rating_min == 60
+
+
+def test_at_least_still_sets_rating():
+    assert parse_mood_prompt("drama rated at least 80").rating_min == 80
+    assert parse_mood_prompt("drama at least 7.5").rating_min == 75

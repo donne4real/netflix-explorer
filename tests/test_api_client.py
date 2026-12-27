@@ -146,3 +146,23 @@ def test_data_and_media_helpers():
     assert expiry_label(opt) == "Leaving Dec 20, 2026"
     assert alpha2_to_alpha3("ng") == "NGA"
     assert alpha2_to_alpha3("us") == "USA"
+
+
+def test_lookup_show_reports_transient_failure_separately_from_missing():
+    client = make_client()
+    client.get_show = MagicMock(side_effect=ApiError("quota"))
+    assert api_client.lookup_show(client, "show-1", "us") == (None, "quota")
+
+    missing = make_client(status=404)
+    assert api_client.lookup_show(missing, "show-2", "us") == (None, None)
+
+
+def test_lookup_show_recovers_once_short_failure_cache_expires():
+    client = make_client()
+    client.get_show = MagicMock(side_effect=[ApiError("quota"), {"id": "show-1"}])
+    api_client.lookup_show(client, "show-1", "us")
+    api_client.lookup_show(client, "show-1", "us")
+    assert client.get_show.call_count == 1  # brief cooldown: reruns don't hammer the API
+
+    api_client.lookup_show.clear()  # stands in for the 60-second expiry
+    assert api_client.lookup_show(client, "show-1", "us") == ({"id": "show-1"}, None)

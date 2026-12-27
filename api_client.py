@@ -76,6 +76,10 @@ class ApiError(Exception):
     """Expected API failure (auth, quota, http error) with a user-friendly message."""
 
 
+class NotFoundError(ApiError):
+    """The title isn't in the database (404): a definite answer, unlike a quota or network error."""
+
+
 class StreamingAvailabilityClient:
     def __init__(self, api_key: str, use_rapidapi: bool = False) -> None:
         if use_rapidapi:
@@ -124,7 +128,7 @@ class StreamingAvailabilityClient:
                 "'key is from RapidAPI' matches where you got it."
             )
         if resp.status_code == 404:
-            raise ApiError(f"Not found ({path}). The title may not exist in the database.")
+            raise NotFoundError(f"Not found ({path}). The title may not exist in the database.")
         if resp.status_code == 429:
             raise ApiError("Rate limit / daily quota exceeded. Free tiers are limited — retry later.")
         if resp.status_code >= 400:
@@ -222,12 +226,24 @@ def cached_show(_client: StreamingAvailabilityClient, show_id: str, country: str
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def cached_show_safe(_client: StreamingAvailabilityClient, show_id: str, country: str | None = None) -> dict | None:
-    """Cached get_show returning None on ApiError (e.g. 404 for titles not in MOTN)."""
+def _cached_show_or_none(_client: StreamingAvailabilityClient, show_id: str, country: str | None = None) -> dict | None:
+    """Cached get_show returning None for titles not in MOTN. Other errors raise, so aren't cached."""
     try:
         return _client.get_show(show_id, country)
-    except ApiError:
+    except NotFoundError:
         return None
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def lookup_show(_client: StreamingAvailabilityClient, show_id: str,
+                country: str | None = None) -> tuple[dict | None, str | None]:
+    """Return (show, error). (None, None) means the title doesn't exist; an error means it
+    couldn't be checked. Errors are kept for only 60s: long enough that reruns don't hammer
+    a failing API, short enough to recover quickly."""
+    try:
+        return _cached_show_or_none(_client, show_id, country), None
+    except ApiError as exc:
+        return None, str(exc)
 
 
 @st.cache_data(ttl=600, show_spinner=False)

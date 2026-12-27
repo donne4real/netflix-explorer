@@ -1,10 +1,14 @@
 """Headless Streamlit UI smoke tests using streamlit.testing.v1.AppTest (no network)."""
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from streamlit.testing.v1 import AppTest
+
+from api_client import ApiError
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
 
@@ -119,3 +123,110 @@ def test_global_map_renders_plotly_choropleth(monkeypatch):
         at.button(key="cmp_run").click().run()
         assert not at.exception, f"Global map raised exception: {at.exception}"
         assert at.session_state["cmp_full"]["id"] == "show-100"
+
+
+@contextmanager
+def _mock_api(**methods):
+    """Patch the catalog API; keyword args override or add client methods."""
+    defaults = {"get_countries": MOCK_COUNTRIES, "get_genres": MOCK_GENRES, "get_top_shows": []}
+    with ExitStack() as stack:
+        for name, value in {**defaults, **methods}.items():
+            kw = {"side_effect": value} if callable(value) else {"return_value": value}
+            stack.enter_context(patch(f"api_client.StreamingAvailabilityClient.{name}", **kw))
+        yield
+
+
+def _fail(*_args, **_kwargs):
+    raise ApiError("quota")
+
+
+def _texts(elements) -> str:
+    return " ".join(str(e.value) for e in elements)
+
+
+def test_watchlist_does_not_call_unchecked_titles_unavailable(monkeypatch):
+    with _mock_api(get_show=_fail):
+        at = _boot_app(monkeypatch)
+        at.session_state["watchlist"] = [{"id": "show-100", "title": "King of Boys"}]
+        at.run()
+    assert not at.exception
+    assert "Not on Netflix" not in _texts(at.info)
+    assert "Couldn't check" in _texts(at.warning) and "King of Boys" in _texts(at.warning)
+
+
+def test_origin_search_warns_when_titles_could_not_be_checked(monkeypatch):
+    with _mock_api(get_show=_fail), patch("tmdb_client.TmdbClient.discover", return_value=[{"id": 1}]):
+        at = _boot_app(monkeypatch)
+        at.run()
+        at.text_input(key="mood_prompt_input").input("Nigerian movie")
+        at.button(key="FormSubmitter:mood_form-✨ Discover").click().run()
+    assert not at.exception
+    assert "Couldn't check 1" in _texts(at.warning)
+
+
+def test_similar_shows_warns_when_titles_could_not_be_checked(monkeypatch):
+    with (
+        _mock_api(get_show=_fail, search_by_title=[MOCK_SHOW]),
+        patch("tmdb_client.TmdbClient.recommendations", return_value=[{"id": 1}]),
+        patch("tmdb_client.TmdbClient.similar", return_value=[]),
+    ):
+        at = _boot_app(monkeypatch)
+        at.run()
+        at.text_input(key="sim_q").input("King of Boys")
+        at.button(key="FormSubmitter:sim_search_form-🔍 Search").click().run()
+        at.button(key="sim_run").click().run()
+    assert not at.exception
+    assert "Couldn't check 1" in _texts(at.warning)
+
+
+@pytest.mark.parametrize("prompt,expected", [
+    ("Korean thriller series", {"tv/1"}),
+    ("Korean crime or thriller series", {"tv/1", "tv/2"}),
+])
+def test_origin_search_keeps_genres_tmdb_lacks_for_tv(monkeypatch, prompt, expected):
+    genres = {"tv/1": "thriller", "tv/2": "crime", "tv/3": "comedy"}
+
+    def get_show(show_id, country=None):
+        return {**MOCK_SHOW, "id": show_id, "showType": "series", "genres": [{"id": genres[show_id]}]}
+
+    def discover(media_type, **params):
+        # Like TMDB: a crime filter (80) returns only the crime title.
+        return [{"id": 2}] if params.get("with_genres") == "80" else [{"id": 1}, {"id": 2}, {"id": 3}]
+
+    with _mock_api(get_show=get_show), patch("tmdb_client.TmdbClient.discover", side_effect=discover):
+        at = _boot_app(monkeypatch)
+        at.run()
+        at.text_input(key="mood_prompt_input").input(prompt)
+        at.button(key="FormSubmitter:mood_form-✨ Discover").click().run()
+    assert not at.exception
+    assert {s["id"] for s in at.session_state["mood_state"]["shows"]} == expected
+
+
+def test_global_map_hides_previous_title_after_new_pick(monkeypatch):
+    other = {**MOCK_SHOW, "id": "show-200", "title": "Other Film"}
+    with _mock_api(search_by_title=[MOCK_SHOW, other], get_show=MOCK_SHOW):
+        at = _boot_app(monkeypatch)
+        at.run()
+        at.text_input(key="cmp_q").input("film")
+        at.button(key="FormSubmitter:cmp_search_form-🔍 Search").click().run()
+        at.button(key="cmp_run").click().run()
+        assert "Global reach" in [m.label for m in at.metric]
+        at.selectbox(key="cmp_pick").select_index(1).run()
+    assert not at.exception
+    assert "Global reach" not in [m.label for m in at.metric]
+
+
+def test_country_diff_does_not_claim_exclusivity(monkeypatch):
+    def search(country, **_):
+        return {"shows": [{**MOCK_SHOW, "id": f"show-{country}"}]}
+
+    with _mock_api(search_by_filters=search):
+        at = _boot_app(monkeypatch)
+        at.run()
+        at.radio(key="cmp_mode").set_value("⚖️ Two-Country Catalog Diff").run()
+        at.button(key="diff_run").click().run()
+    assert not at.exception
+    labels = [t.label for t in at.tabs] + [m.label for m in at.metric]
+    assert not any("Exclusive" in x for x in labels)
+    assert "Only in United States's top 20" in labels
+    assert "may still be on Netflix" in _texts(at.caption)
