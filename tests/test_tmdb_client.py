@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import requests
 
-from tmdb_client import TmdbClient, TmdbError, motn_genres_to_tmdb, tmdb_poster_url
+from tmdb_client import TmdbClient, TmdbError, cached_tmdb_trailer, min_vote_count, motn_genres_to_tmdb, tmdb_poster_url
 
 
 def test_similar_recommendations_and_error():
@@ -71,3 +71,16 @@ def test_network_error_does_not_expose_api_key():
     with pytest.raises(TmdbError) as err:
         t.discover("movie")
     assert "SECRETKEY" not in "".join(traceback.format_exception(err.value))
+
+
+def test_failed_trailer_lookup_is_retried_not_remembered():
+    t = TmdbClient("dummy")
+    t.trailer_url = MagicMock(side_effect=[TmdbError("down"), "https://youtu.be/x"])
+    with pytest.raises(TmdbError):
+        cached_tmdb_trailer(t, "movie", "550")
+    assert cached_tmdb_trailer(t, "movie", "550") == "https://youtu.be/x"
+
+
+def test_min_vote_count_only_applies_to_rating_sort_and_stays_low_for_small_industries():
+    assert min_vote_count("KR", "popularity") == 1
+    assert min_vote_count("KR", "vote_average") > min_vote_count("NG", "vote_average") > 1

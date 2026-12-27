@@ -80,8 +80,15 @@ class NotFoundError(ApiError):
     """The title isn't in the database (404): a definite answer, unlike a quota or network error."""
 
 
+class VisitorLimitError(ApiError):
+    """This visitor has used their share of the app's API quota."""
+
+
 class StreamingAvailabilityClient:
-    def __init__(self, api_key: str, use_rapidapi: bool = False) -> None:
+    """One instance per visitor session: `max_requests` caps how much of the shared key's
+    quota that session can use. Responses are still cached across all visitors."""
+
+    def __init__(self, api_key: str, use_rapidapi: bool = False, max_requests: int | None = None) -> None:
         if use_rapidapi:
             self.base_url = RAPIDAPI_BASE_URL
             headers = {"X-RapidAPI-Key": api_key, "X-RapidAPI-Host": RAPIDAPI_HOST}
@@ -94,6 +101,16 @@ class StreamingAvailabilityClient:
         self._local = threading.local()
         self._lock = threading.Lock()
         self.request_count = 0
+        self.max_requests = max_requests
+        self._quota_remaining: int | None = None  # as reported by the API, when it does
+
+    @property
+    def calls_left(self) -> int | None:
+        """Requests left before the visitor limit or the API quota is hit; None if unknown."""
+        limits = [self._quota_remaining]
+        if self.max_requests is not None:
+            limits.append(max(self.max_requests - self.request_count, 0))
+        return min((n for n in limits if n is not None), default=None)
 
     def _get_session(self) -> requests.Session:
         """Return the main-thread session (preserving test mockability) or a
@@ -114,10 +131,17 @@ class StreamingAvailabilityClient:
         for attempt in range(MAX_RETRIES + 1):
             try:
                 with self._lock:
+                    if self.max_requests is not None and self.request_count >= self.max_requests:
+                        raise VisitorLimitError(
+                            f"You've reached this visit's limit of {self.max_requests} catalog lookups. "
+                            "Searches you've already run still work, or use your own free API key.")
                     self.request_count += 1
                 resp = sess.get(f"{self.base_url}{path}", params=params, timeout=30)
             except requests.RequestException as exc:
                 raise ApiError(f"Network error calling the API: {exc}") from exc
+            remaining = str(resp.headers.get("X-RateLimit-Requests-Remaining", ""))
+            if remaining.isdigit():
+                self._quota_remaining = int(remaining)
             if resp.status_code in RETRYABLE_STATUSES and attempt < MAX_RETRIES:
                 time.sleep(2 ** attempt)  # backoff: 1s, 2s
                 continue
@@ -200,11 +224,6 @@ class StreamingAvailabilityClient:
 # --------------------------------------------------------------------- #
 # Streamlit-cached helpers (protect the free-tier quota)
 # --------------------------------------------------------------------- #
-@st.cache_resource
-def get_client(api_key: str, use_rapidapi: bool) -> StreamingAvailabilityClient:
-    return StreamingAvailabilityClient(api_key, use_rapidapi)
-
-
 @st.cache_data(ttl=24 * 3600, show_spinner=False)
 def cached_countries(_client: StreamingAvailabilityClient) -> dict:
     return _client.get_countries()
@@ -235,14 +254,24 @@ def _cached_show_or_none(_client: StreamingAvailabilityClient, show_id: str, cou
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def lookup_show(_client: StreamingAvailabilityClient, show_id: str,
+def _lookup_show_cached(_client: StreamingAvailabilityClient, show_id: str,
+                        country: str | None = None) -> tuple[dict | None, str | None]:
+    try:
+        return _cached_show_or_none(_client, show_id, country), None
+    except VisitorLimitError:
+        raise  # never cached: the cache is shared with visitors who still have calls left
+    except ApiError as exc:
+        return None, str(exc)
+
+
+def lookup_show(client: StreamingAvailabilityClient, show_id: str,
                 country: str | None = None) -> tuple[dict | None, str | None]:
     """Return (show, error). (None, None) means the title doesn't exist; an error means it
     couldn't be checked. Errors are kept for only 60s: long enough that reruns don't hammer
     a failing API, short enough to recover quickly."""
     try:
-        return _cached_show_or_none(_client, show_id, country), None
-    except ApiError as exc:
+        return _lookup_show_cached(client, show_id, country)
+    except VisitorLimitError as exc:
         return None, str(exc)
 
 
@@ -280,6 +309,26 @@ def netflix_option_for_country(show: dict, country_code: str) -> dict | None:
         if (opt.get("service") or {}).get("id") == NETFLIX:
             return opt
     return None
+
+
+# Best way to watch first: no extra payment, then paying per title
+ACCESS_ORDER = ("free", "subscription", "addon", "rent", "buy")
+
+
+def other_services(show: dict, country_code: str) -> list[dict]:
+    """Non-Netflix services carrying a show in a country, each once, cheapest access first."""
+    options = [
+        opt for opt in (show.get("streamingOptions") or {}).get(country_code, [])
+        if opt.get("type") in ACCESS_ORDER and (opt.get("service") or {}).get("id") not in (None, NETFLIX)
+    ]
+    options.sort(key=lambda opt: ACCESS_ORDER.index(opt["type"]))
+    best: dict[str, dict] = {}
+    for opt in options:
+        service = opt["service"]
+        best.setdefault(service["id"], {
+            "name": service.get("name") or service["id"], "access": opt["type"], "link": opt.get("link") or "",
+        })
+    return list(best.values())
 
 
 def poster_url(show: dict) -> str | None:

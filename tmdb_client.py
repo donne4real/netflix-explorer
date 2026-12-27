@@ -117,10 +117,8 @@ def cached_tmdb_discover(_tmdb: TmdbClient, media_type: str, **params) -> list[d
 
 @st.cache_data(ttl=24 * 3600, show_spinner=False)
 def cached_tmdb_trailer(_tmdb: TmdbClient, media_type: str, tmdb_id: str) -> str | None:
-    try:
-        return _tmdb.trailer_url(media_type, tmdb_id)
-    except TmdbError:
-        return None
+    """None means TMDB has no trailer. Errors raise TmdbError, so they aren't cached."""
+    return _tmdb.trailer_url(media_type, tmdb_id)
 
 
 # MOTN genre id -> (TMDB movie genre id, TMDB tv genre id); None = no equivalent.
@@ -145,6 +143,17 @@ def motn_genres_to_tmdb(motn_genre_ids: list[str], media_type: str) -> list[int]
         if pair and pair[idx] and pair[idx] not in mapped:
             mapped.append(pair[idx])
     return mapped
+
+
+# Industries whose titles collect plenty of TMDB votes; elsewhere (e.g. Nollywood) votes are scarce
+HIGH_VOTE_ORIGINS = {"US", "GB", "KR", "JP", "IN", "FR", "ES", "DE", "IT"}
+
+
+def min_vote_count(origin_code: str, sort_field: str) -> int:
+    """Votes a title needs to be listed. Rating sorts need more, or a single 10/10 vote ranks first."""
+    if sort_field != "vote_average":
+        return 1
+    return 50 if origin_code in HIGH_VOTE_ORIGINS else 5
 
 
 def genres_missing_from_tmdb(motn_genre_ids: list[str], media_type: str) -> list[str]:

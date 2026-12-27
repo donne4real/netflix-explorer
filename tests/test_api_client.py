@@ -164,5 +164,45 @@ def test_lookup_show_recovers_once_short_failure_cache_expires():
     api_client.lookup_show(client, "show-1", "us")
     assert client.get_show.call_count == 1  # brief cooldown: reruns don't hammer the API
 
-    api_client.lookup_show.clear()  # stands in for the 60-second expiry
+    api_client._lookup_show_cached.clear()  # stands in for the 60-second expiry
     assert api_client.lookup_show(client, "show-1", "us") == ({"id": "show-1"}, None)
+
+
+def test_visitor_limit_stops_requests_before_they_are_sent():
+    client = make_client(payload=[])
+    client.max_requests = 1
+    client.get_genres()
+    assert client.calls_left == 0
+    with pytest.raises(api_client.VisitorLimitError):
+        client.get_genres()
+    assert client._session.get.call_count == 1
+
+
+def test_one_visitors_limit_is_not_cached_for_other_visitors():
+    limited, fresh = make_client(), make_client(payload={"id": "show-1"})
+    limited.max_requests = 0
+    show, error = api_client.lookup_show(limited, "show-1", "us")
+    assert show is None and "limit" in error
+    assert api_client.lookup_show(fresh, "show-1", "us") == ({"id": "show-1"}, None)
+
+
+def test_calls_left_uses_the_quota_reported_by_the_api():
+    client = make_client(payload=[])
+    assert client.calls_left is None
+    client._session.get.return_value.headers = {"X-RateLimit-Requests-Remaining": "7"}
+    client.get_genres()
+    assert client.calls_left == 7
+
+
+def test_other_services_lists_each_service_once_with_cheapest_access_first():
+    def opt(sid, kind):
+        return {"service": {"id": sid, "name": sid.title()}, "type": kind, "link": f"https://{sid}/{kind}"}
+
+    show = {"streamingOptions": {"us": [
+        opt("apple", "buy"), opt("prime", "rent"), opt("prime", "subscription"), opt("netflix", "subscription"),
+    ]}}
+    assert api_client.other_services(show, "us") == [
+        {"name": "Prime", "access": "subscription", "link": "https://prime/subscription"},
+        {"name": "Apple", "access": "buy", "link": "https://apple/buy"},
+    ]
+    assert api_client.other_services(show, "gb") == []

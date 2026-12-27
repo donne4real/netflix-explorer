@@ -21,6 +21,7 @@ from datetime import datetime
 class MoodQuery:
     raw: str
     genres: list[str] = field(default_factory=list)
+    excluded_genres: list[str] = field(default_factory=list)  # "not scary" -> ["horror"]
     genres_relation: str = "and"
     show_type: str | None = None          # "movie" | "series" | None
     origin_country: str | None = None     # ISO alpha-2 uppercase, e.g. "NG", "KR"
@@ -109,6 +110,12 @@ _NEGATED_PHRASE = re.compile(
     r"[\w-]+(?:\s+(?:or|nor)\s+[\w-]+)*"
 )
 
+# Moods too vague to ban a genre over: "not too dark" shouldn't remove every drama
+_VAGUE_MOODS = re.compile(
+    r"\b(?:dark|gritty|intense|emotional|tense|twisty|psychological|space|futuristic|magical|"
+    r"explosive|lighthearted|cozy|feel-?good|heartwarming|wholesome|uplifting)\b"
+)
+
 _HOURS = r"(?:hours?|hrs?|h)\b"
 _MINUTES = r"(?:minutes?|mins?|m)\b"
 _AT_MOST = r"(?:\bunder|\bless\s+than|\bnot?\s+(?:more|longer)\s+than|\bnot\s+over|\bat\s+most|<=?)\s*"
@@ -134,6 +141,7 @@ def parse_mood_prompt(prompt: str, current_year: int | None = None) -> MoodQuery
     raw = (prompt or "").strip()
     # Uppercase "US" is the country; lowercase "us" is usually the pronoun ("for us to watch")
     low = re.sub(r"\bUS\b", "usa", raw).lower()
+    negated = _VAGUE_MOODS.sub(" ", " | ".join(m.group() for m in _NEGATED_PHRASE.finditer(low)))
     low = _NEGATED_PHRASE.sub(lambda m: " " * len(m.group()), low)
     q = MoodQuery(raw=raw, year_max=cur_year)
     if not low:
@@ -184,6 +192,11 @@ def parse_mood_prompt(prompt: str, current_year: int | None = None) -> MoodQuery
         elif any(w in low for w in ("cozy", "feel-good", "heartwarming", "wholesome")):
             q.genres_relation = "or"
         q.chips.append("Genres: " + ", ".join(g.title() for g in q.genres))
+    for pat, g_ids in GENRE_AND_MOOD_PATTERNS:
+        if re.search(pat, negated):
+            q.excluded_genres += [g for g in g_ids if g not in genres + q.excluded_genres]
+    if q.excluded_genres:
+        q.chips.append("Not: " + ", ".join(g.title() for g in q.excluded_genres))
 
     # 4. Runtime constraints (movies)
     m_hr = _record(re.search(_AT_MOST + r"(\d+(?:\.\d+)?)\s*" + _HOURS, low))
@@ -279,10 +292,12 @@ def parse_mood_prompt(prompt: str, current_year: int | None = None) -> MoodQuery
 
 def filter_shows_post(shows: list[dict], mood: MoodQuery) -> list[dict]:
     """Apply client-side filters that the upstream API doesn't expose directly
-    (runtime ceiling/floor, optional keyword substring in origin mode)."""
+    (excluded genres, runtime ceiling/floor, optional keyword substring in origin mode)."""
     out: list[dict] = []
     kw = (mood.keyword or "").lower().strip()
     for s in shows:
+        if any(g.get("id") in mood.excluded_genres for g in s.get("genres", [])):
+            continue
         runtime = s.get("runtime")
         if mood.max_runtime and s.get("showType") == "movie":
             if runtime and runtime > mood.max_runtime:

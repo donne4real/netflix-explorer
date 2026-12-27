@@ -94,3 +94,23 @@ def test_runtime_phrases(prompt, shortest, longest):
 def test_at_least_still_sets_rating():
     assert parse_mood_prompt("drama rated at least 80").rating_min == 80
     assert parse_mood_prompt("drama at least 7.5").rating_min == 75
+
+
+@pytest.mark.parametrize("prompt,excluded", [
+    ("comedy that is not scary", ["horror"]),
+    ("series with no horror or murder", ["horror", "crime"]),
+    ("crime series, not too dark", []),      # vague moods must not ban a whole genre
+    ("horror that is not scary", []),        # an explicit request wins
+])
+def test_negated_genres_are_excluded(prompt, excluded):
+    assert set(parse_mood_prompt(prompt).excluded_genres) == set(excluded)
+
+
+def test_excluded_genres_are_removed_from_results():
+    q = parse_mood_prompt("comedy that is not scary")
+    assert "Not: Horror" in q.chips
+    shows = [
+        {"id": "1", "genres": [{"id": "comedy"}]},
+        {"id": "2", "genres": [{"id": "comedy"}, {"id": "horror"}]},
+    ]
+    assert [s["id"] for s in filter_shows_post(shows, q)] == ["1"]
